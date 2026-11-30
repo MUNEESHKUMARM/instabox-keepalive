@@ -1,0 +1,79 @@
+name: instabox-keepalive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: instabox-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Renew lease and cycle before max-run
+        env:
+          API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          MACHINE_ID: m_agq3yzuasfd45dqedvuoxvsypm
+        shell: bash
+        run: |
+          set -euo pipefail
+          API="https://api.instabox.sh/v1/machines/${MACHINE_ID}"
+          hdr=(-H "X-API-Key: ${API_KEY}" -H "Content-Type: application/json")
+
+          m="$(curl -fsS "${hdr[@]}" "$API")"
+          state="$(jq -r '.state' <<<"$m")"
+          cool="$(jq -r '.cooldownUntil // empty' <<<"$m")"
+          echo "state=$state cooldown=$cool"
+
+          if [ -n "$cool" ]; then
+            cool_ts="$(date -d "$cool" +%s)"
+            if [ "$cool_ts" -gt "$(date +%s)" ]; then
+              echo "in cooldown, skipping"
+              exit 0
+            fi
+          fi
+
+          idem() { cat /proc/sys/kernel/random/uuid; }
+
+          case "$state" in
+            running)
+              curl -fsS -X PUT "${hdr[@]}" -H "Idempotency-Key: $(idem)" \
+                -d '{"ttlSeconds":3600}' "$API/activity-leases/keepalive" >/dev/null
+              limit="$(jq -r '.maxRunMinutes // 120' <<<"$m")"
+              started="$(jq -r '.runStartedAt // empty' <<<"$m")"
+              if [ -n "$started" ]; then
+                start_ts="$(date -d "$started" +%s)"
+                elapsed=$(( ( $(date +%s) - start_ts ) / 60 ))
+                remaining=$(( limit - elapsed ))
+                echo "elapsed=${elapsed}m limit=${limit}m remaining=${remaining}m"
+                if [ "$remaining" -le 30 ]; then
+                  echo "cycling before max-run"
+                  curl -fsS -X POST "${hdr[@]}" -H "Idempotency-Key: $(idem)" \
+                    -d '{}' "$API/suspend" >/dev/null || true
+                  sleep 8
+                  curl -fsS -X POST "${hdr[@]}" -H "Idempotency-Key: $(idem)" \
+                    -d '{}' "$API/resume" >/dev/null || true
+                  sleep 5
+                  curl -fsS -X PUT "${hdr[@]}" -H "Idempotency-Key: $(idem)" \
+                    -d '{"ttlSeconds":3600}' "$API/activity-leases/keepalive" >/dev/null || true
+                fi
+              fi
+              ;;
+            suspended|paused)
+              echo "resuming"
+              curl -fsS -X POST "${hdr[@]}" -H "Idempotency-Key: $(idem)" \
+                -d '{}' "$API/resume" >/dev/null || true
+              ;;
+            stopped)
+              echo "starting"
+              curl -fsS -X POST "${hdr[@]}" -H "Idempotency-Key: $(idem)" \
+                -d '{}' "$API/start" >/dev/null || true
+              ;;
+            *)
+              echo "unexpected state $state"
+              ;;
+          esac
